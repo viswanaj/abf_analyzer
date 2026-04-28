@@ -23,6 +23,7 @@ ml/data/processed/
 ml/artifacts/
 ml/models/
 *.npz
+!tests/fixtures/*.npz
 *.npy
 *.pt
 *.pth
