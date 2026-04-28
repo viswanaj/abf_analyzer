@@ -1,0 +1,17 @@
+project: vc_event_detector
+
+paths:
+  metadata_json: "/path/to/abf_metadata.json"
+  labels_csv: "ml/data/processed/event_labels.csv"
+  model_out: "ml/models/baseline_model.joblib"
+
+features:
+  window_pre_ms: 20.0
+  window_post_ms: 80.0
+  use_prominence: true
+  use_area: true
+  use_duration: true
+
+train:
+  test_size: 0.2
+  random_state: 42

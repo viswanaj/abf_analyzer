@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import sys
 import threading
 import time
@@ -336,6 +337,7 @@ def build_static_figure(
 def _run_dash(ic_rows: List[Dict[str, Any]], *, host: str, port: int, open_browser: bool) -> None:
     import dash
     from dash import Input, Output, dcc, html
+    from current_clamp_features import extract_abf_file
 
     if not ic_rows:
         raise ValueError(
@@ -345,6 +347,233 @@ def _run_dash(ic_rows: List[Dict[str, Any]], *, host: str, port: int, open_brows
     options = [
         {"label": _recording_label(row), "value": str(i)} for i, row in enumerate(ic_rows)
     ]
+
+    _feat_cache: Dict[str, Dict[str, Any]] = {}
+
+    def _cached_metrics(row: Mapping[str, Any]) -> Dict[str, Any]:
+        p = Path(_abf_path_from_row(row)).expanduser().resolve()
+        key = str(p)
+        if key not in _feat_cache:
+            _feat_cache[key] = extract_abf_file(p)
+        return _feat_cache[key]
+
+    _cell = {"border": "1px solid #555", "padding": "6px 10px", "textAlign": "right"}
+    _cell_left = {**_cell, "textAlign": "left"}
+
+    def _fmt(v: Any) -> str:
+        if v is None:
+            return "—"
+        if isinstance(v, (int, np.integer)):
+            return str(int(v))
+        if isinstance(v, (float, np.floating)):
+            if math.isnan(float(v)) or math.isinf(float(v)):
+                return "—"
+            return f"{float(v):.3f}"
+        s = str(v)
+        return s if s else "—"
+
+    def _metrics_panel(row: Mapping[str, Any]) -> html.Div:
+        rec = _cached_metrics(row)
+        sweeps = rec.get("sweeps", [])
+        summary = rec.get("summary", {})
+
+        headers = [
+            ("sweep", "Sweep"),
+            ("step_current_pA", "I step (pA)"),
+            ("rmp_mV", "RMP (mV)"),
+            ("rin_mohm", "Rin (MΩ)"),
+            ("spike_count", "Spikes"),
+            ("first_spike_width_ms", "Width (ms)"),
+            ("mean_isi_ms", "ISI (ms)"),
+            ("firing_rate_hz", "Rate (Hz)"),
+            ("adaptation_index_late_over_early", "Adapt idx"),
+        ]
+
+        head = html.Tr(
+            [
+                html.Th(label, style=_cell_left if key == "sweep" else _cell)
+                for key, label in headers
+            ]
+        )
+        body: List[Any] = []
+        for s in sweeps:
+            body.append(
+                html.Tr(
+                    [
+                        html.Td(_fmt(s.get(key)), style=_cell_left if key == "sweep" else _cell)
+                        for key, _label in headers
+                    ]
+                )
+            )
+
+        summary_row = {
+            "sweep": "Summary",
+            "step_current_pA": summary.get("rheobase_pA"),
+            "rmp_mV": summary.get("rmp_mV_mean"),
+            "rin_mohm": summary.get("rin_mohm_at_minus20pA_mean"),
+            "spike_count": None,
+            "first_spike_width_ms": summary.get("spike_width_ms_mean"),
+            "mean_isi_ms": summary.get("mean_isi_ms_mean"),
+            "firing_rate_hz": summary.get("firing_rate_hz_mean"),
+            "adaptation_index_late_over_early": summary.get("adaptation_index_mean"),
+        }
+        body.append(
+            html.Tr(
+                [
+                    html.Td(
+                        _fmt(summary_row.get(key)),
+                        style={
+                            **(_cell_left if key == "sweep" else _cell),
+                            "fontWeight": "600",
+                            "backgroundColor": "#1a1a1a",
+                        },
+                    )
+                    for key, _label in headers
+                ]
+            )
+        )
+
+        summary_text = (
+            f"Rheobase={_fmt(summary.get('rheobase_pA'))} pA | "
+            f"RMP={_fmt(summary.get('rmp_mV_mean'))} mV | "
+            f"Rin@-20pA={_fmt(summary.get('rin_mohm_at_minus20pA_mean'))} MΩ"
+        )
+        return html.Div(
+            style={"marginBottom": "16px"},
+            children=[
+                html.Div(
+                    "Current-clamp metrics (per sweep + recording summary)",
+                    style={"color": "#e0e0e0", "fontSize": "15px", "fontWeight": "600", "marginBottom": "6px"},
+                ),
+                html.Div(summary_text, style={"color": "#cfcfcf", "marginBottom": "8px"}),
+                html.Div(
+                    style={"maxHeight": "260px", "overflowY": "auto", "overflowX": "auto"},
+                    children=[
+                        html.Table(
+                            style={
+                                "borderCollapse": "collapse",
+                                "color": "#fff",
+                                "fontSize": "13px",
+                                "width": "100%",
+                                "maxWidth": "1200px",
+                            },
+                            children=[html.Thead(head), html.Tbody(body)],
+                        )
+                    ],
+                ),
+            ],
+        )
+
+    def _figure_with_annotations(row: Mapping[str, Any], *, continuous: bool) -> go.Figure:
+        path = Path(_abf_path_from_row(row)).expanduser().resolve()
+        label = _recording_label(row)
+        abf = pyabf.ABF(str(path), loadData=True, cacheStimulusFiles=False)
+        rec = _cached_metrics(row)
+        sweep_map = {int(s.get("sweep", -1)): s for s in rec.get("sweeps", [])}
+
+        fig = go.Figure()
+        for sweep in abf.sweepList:
+            sw = int(sweep)
+            abf.setSweep(sw, channel=0, absoluteTime=continuous)
+            x = np.asarray(abf.sweepX, dtype=float)
+            y = np.asarray(abf.sweepY, dtype=float)
+            color = _SWEEP_COLORS[sw % len(_SWEEP_COLORS)]
+            fig.add_trace(
+                go.Scatter(
+                    x=x,
+                    y=y,
+                    mode="lines",
+                    name=f"sweep {sw}",
+                    line=dict(color=color, width=1.2),
+                    hovertemplate=(
+                        f"<b>{label}</b><br>sweep {sw}<br>"
+                        "time: %{x:.4f} s<br>"
+                        f"{abf.sweepLabelY}: %{{y:.4f}}<extra></extra>"
+                    ),
+                )
+            )
+
+            # Overlay detected spike peaks for each sweep.
+            feat = sweep_map.get(sw, {})
+            ts = feat.get("spike_peak_times_s") or []
+            if ts:
+                if continuous:
+                    pts_x = np.array([float(t) + sw * float(abf.sweepIntervalSec) for t in ts], dtype=float)
+                else:
+                    pts_x = np.array([float(t) for t in ts], dtype=float)
+                pts_y = np.interp(pts_x, x, y)
+                fig.add_trace(
+                    go.Scatter(
+                        x=pts_x,
+                        y=pts_y,
+                        mode="markers",
+                        name=f"sweep {sw} spikes",
+                        marker=dict(color="#ff4d4d", size=7, symbol="x"),
+                        showlegend=False,
+                        hovertemplate=(
+                            f"<b>{label}</b><br>sweep {sw} spike<br>"
+                            "time: %{x:.4f} s<br>"
+                            "Vm: %{y:.3f} mV<extra></extra>"
+                        ),
+                    )
+                )
+
+        # F/I inset (upper-right): injected current vs spike count.
+        sweeps = rec.get("sweeps", [])
+        fi_pts = [
+            (float(s["step_current_pA"]), float(s.get("spike_count", 0)))
+            for s in sweeps
+            if isinstance(s.get("step_current_pA"), (int, float))
+        ]
+        if fi_pts:
+            fi_pts.sort(key=lambda t: t[0])
+            fi_x = [p[0] for p in fi_pts]
+            fi_y = [p[1] for p in fi_pts]
+            fig.add_trace(
+                go.Scatter(
+                    x=fi_x,
+                    y=fi_y,
+                    mode="lines+markers",
+                    marker=dict(size=6, color="#ffd54f"),
+                    line=dict(width=1.5, color="#ffd54f"),
+                    name="F/I",
+                    xaxis="x2",
+                    yaxis="y2",
+                    hovertemplate="I: %{x:.1f} pA<br>Spikes: %{y:.0f}<extra></extra>",
+                )
+            )
+            fig.update_layout(
+                xaxis2=dict(
+                    domain=[0.70, 0.98],
+                    anchor="y2",
+                    title=dict(text="Current injected (pA)", font=dict(size=10)),
+                    showgrid=True,
+                    gridcolor="rgba(255,255,255,0.25)",
+                    zeroline=False,
+                    linecolor="white",
+                    tickcolor="white",
+                    color="white",
+                    tickfont=dict(size=10),
+                ),
+                yaxis2=dict(
+                    domain=[0.67, 0.98],
+                    anchor="x2",
+                    title=dict(text="# Spikes", font=dict(size=10)),
+                    showgrid=True,
+                    gridcolor="rgba(255,255,255,0.25)",
+                    zeroline=False,
+                    linecolor="white",
+                    tickcolor="white",
+                    color="white",
+                    tickfont=dict(size=10),
+                ),
+            )
+
+        y_title = getattr(abf, "sweepLabelY", None) or "Membrane potential (mV)"
+        title_html = _recording_title_html(row, abf)
+        x_title = "Time (s, file timeline)" if continuous else "Time (s, per sweep)"
+        _apply_dark_theme(fig, title_html, y_title, xaxis_title=x_title)
+        return fig
 
     app = dash.Dash(__name__)
     app.title = "Current-clamp ABF viewer"
@@ -391,6 +620,7 @@ def _run_dash(ic_rows: List[Dict[str, Any]], *, host: str, port: int, open_brows
                     ),
                 ],
             ),
+            html.Div(id="metrics-panel", children=_metrics_panel(ic_rows[0])),
             dcc.Graph(
                 id="abf-graph",
                 figure=figure_from_row(ic_rows[0], continuous=False),
@@ -402,12 +632,14 @@ def _run_dash(ic_rows: List[Dict[str, Any]], *, host: str, port: int, open_brows
 
     @app.callback(
         Output("abf-graph", "figure"),
+        Output("metrics-panel", "children"),
         Input("recording-dropdown", "value"),
         Input("view-mode", "value"),
     )
-    def _update(idx: str, view_mode: str) -> go.Figure:
+    def _update(idx: str, view_mode: str) -> Tuple[go.Figure, Any]:
         continuous = view_mode == "continuous"
-        return figure_from_row(ic_rows[int(idx)], continuous=continuous)
+        row = ic_rows[int(idx)]
+        return _figure_with_annotations(row, continuous=continuous), _metrics_panel(row)
 
     url = f"http://{host}:{port}/"
     if open_browser:
