@@ -1,0 +1,15 @@
+This directory contains a Python port of FADE (Fast automated blind deconvolution
+of multi-phasic EPSCs), originally written in MATLAB by Daniel Andor-Ardó.
+
+Original software: https://github.com/andorardo/fade
+License: BSD-3-Clause (see LICENSE)
+
+Reference:
+  Fast, automated implementation of temporally precise blind deconvolution of
+  multiphasic excitatory postsynaptic currents
+  Daniel Andor-Ardó, Erica C. Keen, A. J. Hudspeth, Marcelo O. Magnasco
+  PLoS ONE 7(6): e38198 (2012)
+  https://doi.org/10.1371/journal.pone.0038198
+
+The Python port is an independent reimplementation for use from NumPy/SciPy.
+It is not endorsed by the original authors.

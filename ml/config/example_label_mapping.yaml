@@ -1,0 +1,16 @@
+# Map your ground-truth CSV columns to canonical names used by event_label_tables.py
+#
+# Usage:
+#   python event_label_tables.py --metadata abf_metadata.json --labels events.csv \
+#     --mapping ml/config/example_label_mapping.yaml -o labels_normalized.csv
+
+abf_path_column: file
+sweep_column: sweep
+time_s_column: time_s
+time_unit: s
+label_column: label
+# Optional:
+# onset_s_column: onset_s
+# offset_s_column: offset_s
+# peak_s_column: peak_s
+# default_sweep: 0
