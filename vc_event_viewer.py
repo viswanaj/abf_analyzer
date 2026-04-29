@@ -3,7 +3,8 @@ Interactive explorer for non-membrane-test voltage-clamp ABFs.
 
 This app is intended as a practical first pass for event hunting:
 - Plot one sweep at a time for each VC recording.
-- Detect inward/outward events using threshold crossings on baseline-subtracted current.
+- Detect inward/outward events using threshold crossings on baseline-subtracted current,
+  or optionally run the FADE blind deconvolution model (slow; EPSC-oriented).
 - Show per-event metrics so thresholds can be tuned iteratively.
 """
 
@@ -17,7 +18,7 @@ import time
 import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import dash
 import numpy as np
@@ -27,6 +28,16 @@ from dash import Input, Output, dcc, html
 
 from current_clamp_viewer import _apply_dark_theme, _recording_title_html, _recording_label, load_metadata_rows
 from membrane_test_viewer import is_membrane_test_row
+
+
+@dataclass
+class FadePeak:
+    """One FADE-detected event (sparse-prior island) on the processed trace."""
+
+    peak_idx: int
+    peak_s: float
+    peak_pA: float
+    amp_sum: float
 
 
 @dataclass
@@ -239,6 +250,95 @@ def _events_table(events: List[Event]) -> html.Div:
     )
 
 
+def _fade_events_table(peaks: List[FadePeak], *, alpha: float, error: Optional[str] = None) -> html.Div:
+    cell = {"border": "1px solid #555", "padding": "6px 8px", "textAlign": "right"}
+    left = {**cell, "textAlign": "left"}
+    if error:
+        return html.Div(
+            style={"marginBottom": "14px"},
+            children=[
+                html.Div("FADE", style={"color": "#e57373", "fontWeight": "600", "marginBottom": "6px"}),
+                html.Div(error, style={"color": "#ffcdd2", "fontSize": "13px"}),
+            ],
+        )
+    head = html.Tr(
+        [
+            html.Th("Event", style=left),
+            html.Th("Peak (s)", style=cell),
+            html.Th("Index", style=cell),
+            html.Th("I @ peak (pA)", style=cell),
+            html.Th("Amp (sum)", style=cell),
+        ]
+    )
+    body = []
+    for i, p in enumerate(peaks, start=1):
+        body.append(
+            html.Tr(
+                [
+                    html.Td(str(i), style=left),
+                    html.Td(f"{p.peak_s:.4f}", style=cell),
+                    html.Td(str(p.peak_idx), style=cell),
+                    html.Td(f"{p.peak_pA:.3f}", style=cell),
+                    html.Td(f"{p.amp_sum:.4f}", style=cell),
+                ]
+            )
+        )
+    summary = f"FADE: {len(peaks)} event(s) | last α={alpha:.4g}"
+    return html.Div(
+        style={"marginBottom": "14px"},
+        children=[
+            html.Div(summary, style={"color": "#ddd", "marginBottom": "6px", "fontWeight": "600"}),
+            html.Div(
+                style={"maxHeight": "260px", "overflowY": "auto", "overflowX": "auto"},
+                children=[
+                    html.Table(
+                        style={"borderCollapse": "collapse", "color": "#fff", "fontSize": "13px", "width": "100%"},
+                        children=[html.Thead(head), html.Tbody(body)],
+                    )
+                ],
+            ),
+        ],
+    )
+
+
+def _run_fade_peaks(
+    y: np.ndarray,
+    rate_hz: float,
+    *,
+    updates: int,
+    mem_threshold: float,
+    use_t_mle: bool,
+    seed: int,
+) -> Tuple[List[FadePeak], float]:
+    """Run FADE updates and return peak list + final alpha."""
+    from fade import FADE
+
+    F = FADE(rate_hz, y, use_t_mle=use_t_mle, rng=seed)
+    F.threshold = float(mem_threshold)
+    n_up = max(1, int(updates))
+    for _ in range(n_up):
+        F.update()
+    t_idx = np.asarray(F.times, dtype=int)
+    amps = np.asarray(F.amplitudes, dtype=float)
+    m = min(len(t_idx), len(amps))
+    t_idx = t_idx[:m]
+    amps = amps[:m]
+    pairs = sorted(zip(t_idx.tolist(), amps.tolist()), key=lambda p: p[0])
+    peaks: List[FadePeak] = []
+    for ix, a in pairs:
+        ix = int(ix)
+        if 0 <= ix < len(y):
+            peaks.append(
+                FadePeak(
+                    peak_idx=ix,
+                    peak_s=float("nan"),
+                    peak_pA=float(y[ix]),
+                    amp_sum=float(a),
+                )
+            )
+    return peaks, float(F.alpha)
+
+
 def _figure_for_sweep(
     row: Mapping[str, Any],
     sweep: int,
@@ -248,22 +348,17 @@ def _figure_for_sweep(
     min_duration_ms: float,
     min_distance_ms: float,
     smooth_ms: float,
-) -> Tuple[go.Figure, List[Event]]:
+    *,
+    detection_method: str = "threshold",
+    fade_updates: int = 3,
+    fade_mem_threshold: float = 5.0,
+    fade_use_t_mle: bool = False,
+    fade_seed: int = 0,
+) -> Tuple[go.Figure, html.Div]:
     abf = pyabf.ABF(str(_abf_path_from_row(row)), loadData=True, cacheStimulusFiles=False)
     abf.setSweep(sweep, channel=0, absoluteTime=False)
     x = np.asarray(abf.sweepX, dtype=float)
     y = np.asarray(abf.sweepY, dtype=float)
-    events = detect_events(
-        x,
-        y,
-        sweep=sweep,
-        threshold_sigma=threshold_sigma,
-        prominence_sigma=prominence_sigma,
-        polarity=polarity,
-        min_duration_ms=min_duration_ms,
-        min_distance_ms=min_distance_ms,
-        smooth_ms=smooth_ms,
-    )
 
     fig = go.Figure()
     fig.add_trace(
@@ -277,30 +372,81 @@ def _figure_for_sweep(
         )
     )
 
-    if events:
-        for pol, color in (("inward", "#4fc3f7"), ("outward", "#ffb74d")):
-            xs = [x[e.peak_idx] for e in events if e.polarity == pol]
-            ys = [y[e.peak_idx] for e in events if e.polarity == pol]
-            if xs:
+    if detection_method == "fade":
+        try:
+            peaks, alpha = _run_fade_peaks(
+                y,
+                float(abf.dataRate),
+                updates=fade_updates,
+                mem_threshold=fade_mem_threshold,
+                use_t_mle=fade_use_t_mle,
+                seed=fade_seed,
+            )
+            for p in peaks:
+                p.peak_s = float(x[p.peak_idx]) if 0 <= p.peak_idx < len(x) else float("nan")
+            if peaks:
                 fig.add_trace(
                     go.Scatter(
-                        x=xs,
-                        y=ys,
+                        x=[p.peak_s for p in peaks],
+                        y=[p.peak_pA for p in peaks],
                         mode="markers",
-                        name=f"{pol} peaks",
-                        marker=dict(color=color, size=8, symbol="x"),
+                        name="FADE peaks",
+                        marker=dict(color="#e040fb", size=9, symbol="x"),
+                        hovertemplate="FADE<br>time: %{x:.4f} s<br>I: %{y:.3f} pA<extra></extra>",
                     )
                 )
+            subtitle = (
+                f"Sweep {sweep} | FADE | events={len(peaks)} | updates={fade_updates} | "
+                f"MEM thr={fade_mem_threshold:.2g} | t-MLE={'on' if fade_use_t_mle else 'off'}"
+            )
+            title = _recording_title_html(row, abf) + (
+                f"<br><span style='font-size:12px;font-weight:400;opacity:0.9'>{subtitle}</span>"
+            )
+            table = _fade_events_table(peaks, alpha=alpha)
+        except Exception as exc:  # noqa: BLE001 — show error in UI
+            subtitle = f"Sweep {sweep} | FADE failed: {exc}"
+            title = _recording_title_html(row, abf) + (
+                f"<br><span style='font-size:12px;font-weight:400;opacity:0.9'>{subtitle}</span>"
+            )
+            table = _fade_events_table([], alpha=float("nan"), error=str(exc))
+    else:
+        events = detect_events(
+            x,
+            y,
+            sweep=sweep,
+            threshold_sigma=threshold_sigma,
+            prominence_sigma=prominence_sigma,
+            polarity=polarity,
+            min_duration_ms=min_duration_ms,
+            min_distance_ms=min_distance_ms,
+            smooth_ms=smooth_ms,
+        )
+        if events:
+            for pol, color in (("inward", "#4fc3f7"), ("outward", "#ffb74d")):
+                xs = [x[e.peak_idx] for e in events if e.polarity == pol]
+                ys = [y[e.peak_idx] for e in events if e.polarity == pol]
+                if xs:
+                    fig.add_trace(
+                        go.Scatter(
+                            x=xs,
+                            y=ys,
+                            mode="markers",
+                            name=f"{pol} peaks",
+                            marker=dict(color=color, size=8, symbol="x"),
+                        )
+                    )
+        subtitle = (
+            f"Sweep {sweep} | events={len(events)} | threshold={threshold_sigma:.2f}σ | "
+            f"prom={prominence_sigma:.2f}σ"
+        )
+        title = _recording_title_html(row, abf) + (
+            f"<br><span style='font-size:12px;font-weight:400;opacity:0.9'>{subtitle}</span>"
+        )
+        table = _events_table(events)
 
-    title = _recording_title_html(row, abf) + (
-        f"<br><span style='font-size:12px;font-weight:400;opacity:0.9'>"
-        f"Sweep {sweep} | events={len(events)} | threshold={threshold_sigma:.2f}σ | "
-        f"prom={prominence_sigma:.2f}σ"
-        f"</span>"
-    )
     ytitle = getattr(abf, "sweepLabelY", None) or "Clamp current (pA)"
     _apply_dark_theme(fig, title, ytitle, xaxis_title="Time (s, per sweep)")
-    return fig, events
+    return fig, table
 
 
 def run_dash(rows: List[Dict[str, Any]], host: str, port: int, open_browser: bool) -> None:
@@ -310,7 +456,17 @@ def run_dash(rows: List[Dict[str, Any]], host: str, port: int, open_browser: boo
     options = [{"label": _recording_label(r), "value": str(i)} for i, r in enumerate(rows)]
     first_abf = pyabf.ABF(str(_abf_path_from_row(rows[0])), loadData=False, cacheStimulusFiles=False)
     sweep_max = max(0, int(first_abf.sweepCount) - 1)
-    fig0, ev0 = _figure_for_sweep(rows[0], 0, "both", 5.0, 2.0, 0.4, 1.0, 0.2)
+    fig0, table0 = _figure_for_sweep(
+        rows[0],
+        0,
+        "both",
+        5.0,
+        2.0,
+        0.4,
+        1.0,
+        0.2,
+        detection_method="threshold",
+    )
 
     app = dash.Dash(__name__)
     app.title = "VC Event Explorer"
@@ -324,6 +480,21 @@ def run_dash(rows: List[Dict[str, Any]], host: str, port: int, open_browser: boo
                         children=[
                             html.Label("Recording", style={"color": "#fff", "display": "block", "marginBottom": "4px"}),
                             dcc.Dropdown(id="recording", options=options, value="0", clearable=False, style={"minWidth": "320px"}),
+                        ]
+                    ),
+                    html.Div(
+                        children=[
+                            html.Label("Detection", style={"color": "#fff", "display": "block", "marginBottom": "4px"}),
+                            dcc.Dropdown(
+                                id="detection-method",
+                                options=[
+                                    {"label": "Threshold + peaks (fast)", "value": "threshold"},
+                                    {"label": "FADE deconvolution (slow)", "value": "fade"},
+                                ],
+                                value="threshold",
+                                clearable=False,
+                                style={"minWidth": "220px"},
+                            ),
                         ]
                     ),
                     html.Div(
@@ -381,7 +552,56 @@ def run_dash(rows: List[Dict[str, Any]], host: str, port: int, open_browser: boo
                     ),
                 ],
             ),
-            html.Div(id="event-table", children=_events_table(ev0)),
+            html.Div(
+                id="fade-controls",
+                style={
+                    "display": "flex",
+                    "flexWrap": "wrap",
+                    "gap": "14px",
+                    "alignItems": "end",
+                    "marginBottom": "12px",
+                    "padding": "10px",
+                    "border": "1px solid #444",
+                    "borderRadius": "6px",
+                },
+                children=[
+                    html.Div(
+                        style={"color": "#bbb", "fontSize": "13px", "marginRight": "8px", "alignSelf": "center"},
+                        children="FADE options (used when Detection = FADE):",
+                    ),
+                    html.Div(
+                        children=[
+                            html.Label("FADE updates", style={"color": "#fff", "display": "block", "marginBottom": "4px"}),
+                            dcc.Input(id="fade-updates", type="number", value=3, min=1, max=20, step=1, style={"width": "90px"}),
+                        ]
+                    ),
+                    html.Div(
+                        children=[
+                            html.Label("MEM threshold", style={"color": "#fff", "display": "block", "marginBottom": "4px"}),
+                            dcc.Input(id="fade-mem-thr", type="number", value=5.0, min=0.1, step=0.5, style={"width": "90px"}),
+                        ]
+                    ),
+                    html.Div(
+                        children=[
+                            html.Label("RNG seed", style={"color": "#fff", "display": "block", "marginBottom": "4px"}),
+                            dcc.Input(id="fade-seed", type="number", value=0, step=1, style={"width": "90px"}),
+                        ]
+                    ),
+                    html.Div(
+                        children=[
+                            dcc.Checklist(
+                                id="fade-t-mle",
+                                options=[{"label": " Student-t MLE baseline", "value": "yes"}],
+                                value=[],
+                                style={"color": "#fff"},
+                                inputStyle={"marginRight": "6px"},
+                            ),
+                        ],
+                        style={"alignSelf": "center"},
+                    ),
+                ],
+            ),
+            html.Div(id="event-table", children=table0),
             dcc.Graph(id="graph", figure=fig0, style={"height": "78vh"}, config={"scrollZoom": True, "displayModeBar": True}),
         ],
     )
@@ -404,22 +624,32 @@ def run_dash(rows: List[Dict[str, Any]], host: str, port: int, open_browser: boo
         Output("event-table", "children"),
         Input("recording", "value"),
         Input("sweep", "value"),
+        Input("detection-method", "value"),
         Input("polarity", "value"),
         Input("sigma", "value"),
         Input("mindur", "value"),
         Input("mindist", "value"),
         Input("prom", "value"),
         Input("smooth", "value"),
+        Input("fade-updates", "value"),
+        Input("fade-mem-thr", "value"),
+        Input("fade-seed", "value"),
+        Input("fade-t-mle", "value"),
     )
     def _update(
         rec_idx: str,
         sweep: int,
+        detection_method: str,
         polarity: str,
         sigma: float,
         mindur: float,
         mindist: float,
         prom: float,
         smooth: float,
+        fade_updates: Any,
+        fade_mem_thr: Any,
+        fade_seed: Any,
+        fade_t_mle: Any,
     ) -> Tuple[go.Figure, Any]:
         row = rows[int(rec_idx)]
         sig = 5.0 if sigma is None else float(sigma)
@@ -428,8 +658,27 @@ def run_dash(rows: List[Dict[str, Any]], host: str, port: int, open_browser: boo
         pr = 2.0 if prom is None else float(prom)
         sm = 0.2 if smooth is None else float(smooth)
         sw = 0 if sweep is None else int(sweep)
-        fig, events = _figure_for_sweep(row, sw, polarity or "both", sig, pr, md, mdis, sm)
-        return fig, _events_table(events)
+        method = detection_method or "threshold"
+        fu = 3 if fade_updates is None else int(fade_updates)
+        fmt = 5.0 if fade_mem_thr is None else float(fade_mem_thr)
+        fseed = 0 if fade_seed is None else int(fade_seed)
+        use_t_mle = isinstance(fade_t_mle, list) and "yes" in fade_t_mle
+        fig, table = _figure_for_sweep(
+            row,
+            sw,
+            polarity or "both",
+            sig,
+            pr,
+            md,
+            mdis,
+            sm,
+            detection_method=method,
+            fade_updates=fu,
+            fade_mem_threshold=fmt,
+            fade_use_t_mle=use_t_mle,
+            fade_seed=fseed,
+        )
+        return fig, table
 
     url = f"http://{host}:{port}/"
     if open_browser:

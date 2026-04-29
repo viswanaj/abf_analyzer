@@ -26,6 +26,16 @@ Pass a custom initial filter as a 1D array for the third argument, or `None` for
 
 `numpy`, `scipy`
 
+## ABF (voltage clamp)
+
+Use the measured **current** trace (typical VC: ADC units `pA`). From the repo root:
+
+```bash
+python -m fade /path/to/recording.abf --sweep 0 --updates 6 --no-t-mle
+```
+
+`--no-t-mle` matches setups without MATLAB’s `mle` stats step and is a bit faster. Use `--max-samples 20000` to crop long sweeps for quicker runs. Tune `--threshold` (MEM island threshold on the sparse prior) if you get too few or too many events.
+
 ## Tests
 
 ```bash
